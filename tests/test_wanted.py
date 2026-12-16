@@ -133,7 +133,7 @@ def test_searcher_refreshes_and_feeds_rss():
     ec = FakeEC()
     ec.results = [make_result(H1, "Linternas 1x05. Luces fuera [HD-720p][Spanish].mkv", 900_000_000, sources=6)]
     cfg = make_cfg(sonarr_url="http://sonarr:8989", sonarr_api_key="k", wanted_interval=900, wanted_research_interval=3600)
-    fetch = FakeFetch({"/wanted/missing": sonarr_payload(episode(5, 1, 5, NOW - timedelta(hours=1)))})
+    fetch = FakeFetch({"/wanted/missing": sonarr_payload(episode(5, 1, 5, datetime.now(timezone.utc) - timedelta(hours=1)))})
     ticks = [1000.0]
     search = SearchService(ec, cfg)
     wanted = WantedSearcher(search, cfg, fetch=fetch, clock=lambda: ticks[0])
@@ -182,8 +182,8 @@ def test_searcher_respects_search_budget():
     fetch = FakeFetch(
         {
             "/wanted/missing": sonarr_payload(
-                episode(1, 1, 1, NOW - timedelta(hours=1)),
-                episode(2, 1, 2, NOW - timedelta(hours=2)),
+                episode(1, 1, 1, datetime.now(timezone.utc) - timedelta(hours=1)),
+                episode(2, 1, 2, datetime.now(timezone.utc) - timedelta(hours=2)),
             )
         }
     )
