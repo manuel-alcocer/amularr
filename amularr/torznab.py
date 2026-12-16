@@ -32,17 +32,25 @@ ET.register_namespace("atom", ATOM_NS)
 
 CAT_MOVIES, CAT_MOVIES_SD, CAT_MOVIES_HD, CAT_MOVIES_UHD = 2000, 2030, 2040, 2045
 CAT_TV, CAT_TV_SD, CAT_TV_HD, CAT_TV_UHD = 5000, 5030, 5040, 5045
+CAT_AUDIO, CAT_AUDIO_MP3, CAT_AUDIO_LOSSLESS = 3000, 3010, 3040
 CAT_OTHER, CAT_OTHER_MISC = 8000, 8010
 
 CATEGORIES: dict[int, tuple[str, dict[int, str]]] = {
     CAT_MOVIES: ("Movies", {CAT_MOVIES_SD: "Movies/SD", CAT_MOVIES_HD: "Movies/HD", CAT_MOVIES_UHD: "Movies/UHD"}),
     CAT_TV: ("TV", {CAT_TV_SD: "TV/SD", CAT_TV_HD: "TV/HD", CAT_TV_UHD: "TV/UHD"}),
+    CAT_AUDIO: ("Audio", {CAT_AUDIO_MP3: "Audio/MP3", CAT_AUDIO_LOSSLESS: "Audio/Lossless"}),
     CAT_OTHER: ("Other", {CAT_OTHER_MISC: "Other/Misc"}),
 }
 
 DOMAIN_TV = "tv"
 DOMAIN_MOVIES = "movies"
+DOMAIN_MUSIC = "music"
 DOMAIN_OTHER = "other"
+
+# Audio files a music request may return. Archives (rar/zip) are left out:
+# Lidarr neither unpacks them nor imports what it cannot read.
+AUDIO_EXTENSIONS = frozenset("mp3 flac m4a ogg opus ape wav wv wma aac".split())
+LOSSLESS_EXTENSIONS = frozenset("flac ape wav wv".split())
 
 _RE_UHD = re.compile(r"(?i)\b(2160p|4k|uhd)\b")
 _RE_HD = re.compile(r"(?i)\b(720p|1080p|1080i)\b")
@@ -61,8 +69,22 @@ def clean_query(text: str) -> str:
     return " ".join(text.split())
 
 
-def build_queries(kind: str, q: str, season: str | None, ep: str | None, year: str | None) -> list[str]:
+def build_queries(
+    kind: str,
+    q: str,
+    season: str | None,
+    ep: str | None,
+    year: str | None,
+    artist: str | None = None,
+    album: str | None = None,
+) -> list[str]:
     """Return the ed2k keyword searches to run for one Torznab request."""
+    if kind == "music":
+        # Lidarr sends artist/album when the caps advertise them; ed2k
+        # album files are usually named "Artist - Album".
+        words = clean_query(" ".join(p for p in (artist, album) if p))
+        q = words or clean_query(q or "")
+        return [q] if q else []
     q = clean_query(q or "")
     if not q:
         return []
@@ -83,8 +105,16 @@ def build_queries(kind: str, q: str, season: str | None, ep: str | None, year: s
     return [q]
 
 
-def classify(name: str, domain: str) -> tuple[int, int]:
+def extension(name: str) -> str:
+    return name.rsplit(".", 1)[-1].lower() if "." in name else ""
+
+
+def classify(name: str, domain: str, lossless: frozenset[str] = frozenset(LOSSLESS_EXTENSIONS)) -> tuple[int, int]:
     """Return (parent category, sub category) for a result."""
+    if domain == DOMAIN_MUSIC or (domain == "auto" and extension(name) in AUDIO_EXTENSIONS):
+        if extension(name) in lossless:
+            return CAT_AUDIO, CAT_AUDIO_LOSSLESS
+        return CAT_AUDIO, CAT_AUDIO_MP3
     if domain == DOMAIN_TV or (domain != DOMAIN_OTHER and _RE_EPISODE.search(name)):
         if _RE_UHD.search(name):
             return CAT_TV, CAT_TV_UHD
@@ -114,11 +144,15 @@ def domain_for(kind: str, cats: set[int]) -> str:
         return DOMAIN_TV
     if kind == "movie":
         return DOMAIN_MOVIES
+    if kind == "music":
+        return DOMAIN_MUSIC
     parents = {c - c % 1000 for c in cats}
     if parents == {CAT_TV}:
         return DOMAIN_TV
     if parents == {CAT_MOVIES}:
         return DOMAIN_MOVIES
+    if parents == {CAT_AUDIO}:
+        return DOMAIN_MUSIC
     if parents == {CAT_OTHER}:
         return DOMAIN_OTHER
     return "auto"
@@ -156,8 +190,8 @@ def caps_xml(config: Config) -> bytes:
     ET.SubElement(searching, "search", available="yes", supportedParams="q")
     ET.SubElement(searching, "tv-search", available="yes", supportedParams="q,season,ep")
     ET.SubElement(searching, "movie-search", available="yes", supportedParams="q,year")
-    ET.SubElement(searching, "music-search", available="no", supportedParams="q")
-    ET.SubElement(searching, "audio-search", available="no", supportedParams="q")
+    ET.SubElement(searching, "music-search", available="yes", supportedParams="q,artist,album")
+    ET.SubElement(searching, "audio-search", available="yes", supportedParams="q,artist,album")
     ET.SubElement(searching, "book-search", available="no", supportedParams="q")
     categories = ET.SubElement(caps, "categories")
     for parent_id, (parent_name, subs) in CATEGORIES.items():
@@ -223,7 +257,9 @@ class TorznabAPI:
         kind = (params.get("t") or "").lower()
         if kind == "caps":
             return Response.xml(caps_xml(cfg))
-        if kind not in ("search", "tvsearch", "movie"):
+        if kind == "audio":
+            kind = "music"
+        if kind not in ("search", "tvsearch", "movie", "music"):
             return Response.xml(error_xml(202, "No such function"), 400)
 
         cats = parse_cats(params.get("cat"))
@@ -232,10 +268,24 @@ class TorznabAPI:
         limit = max(1, min(limit, cfg.max_results))
         offset = max(0, _int(params.get("offset"), 0))
 
-        queries = build_queries(kind, params.get("q", ""), params.get("season"), params.get("ep"), params.get("year"))
+        queries = build_queries(
+            kind,
+            params.get("q", ""),
+            params.get("season"),
+            params.get("ep"),
+            params.get("year"),
+            params.get("artist"),
+            params.get("album"),
+        )
+        file_type = self._file_type(domain)
         if queries:
-            file_type = cfg.file_type if domain in (DOMAIN_TV, DOMAIN_MOVIES, "auto") else ""
             results = self._run_queries(queries, file_type)
+        elif domain == DOMAIN_MUSIC:
+            # No wanted list for music: recent searches, else the feed query
+            # (Lidarr rejects an indexer whose test feed is empty).
+            results = self.search.recent()
+            if not self._filter(results, domain, cats) and cfg.music_rss_query:
+                results = self.search.search(cfg.music_rss_query, file_type=file_type)
         else:
             # RSS-style request without keywords. ed2k has no "what's new",
             # so serve what the wanted-list searcher found for the *arr apps
@@ -246,7 +296,6 @@ class TorznabAPI:
             self.wanted.maybe_refresh(sources)
             results = self._merge(self.wanted.results(sources), self.search.recent())
             if not results and cfg.rss_query:
-                file_type = cfg.file_type if domain in (DOMAIN_TV, DOMAIN_MOVIES, "auto") else ""
                 results = self.search.search(cfg.rss_query, file_type=file_type)
 
         items = self._filter(results, domain, cats)
@@ -255,6 +304,13 @@ class TorznabAPI:
         page = items[offset : offset + limit]
         log.info("torznab %s q=%r cats=%s -> %d results (%d returned)", kind, params.get("q", ""), sorted(cats), total, len(page))
         return Response.xml(results_xml(page, cfg, offset, total))
+
+    def _file_type(self, domain: str) -> str:
+        if domain == DOMAIN_MUSIC:
+            return self.config.music_file_type
+        if domain in (DOMAIN_TV, DOMAIN_MOVIES, "auto"):
+            return self.config.file_type
+        return ""
 
     def _run_queries(self, queries: list[str], file_type: str) -> list[SearchResult]:
         return self._merge(*(self.search.search(query, file_type=file_type) for query in queries))
@@ -274,16 +330,20 @@ class TorznabAPI:
         cfg = self.config
         video_only = domain in (DOMAIN_TV, DOMAIN_MOVIES)
         allowed_ext = set(cfg.video_extensions)
+        audio_ext = set(cfg.audio_extensions)
+        lossless = frozenset(cfg.lossless_extensions)
         items: list[Item] = []
         for r in results:
             if not r.hash or r.size <= 0:
                 continue
             if r.sources < cfg.min_sources:
                 continue
-            ext = r.name.rsplit(".", 1)[-1].lower() if "." in r.name else ""
+            ext = extension(r.name)
             if video_only and ext not in allowed_ext:
                 continue
-            parent, sub = classify(r.name, domain)
+            if domain == DOMAIN_MUSIC and ext not in audio_ext:
+                continue
+            parent, sub = classify(r.name, domain, lossless)
             if not cat_allowed(parent, sub, cats):
                 continue
             items.append(Item(r, parent, sub, self.search.first_seen(r.hash)))

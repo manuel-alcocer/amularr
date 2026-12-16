@@ -11,6 +11,9 @@ DEFAULT_VIDEO_EXTENSIONS = (
     "mkv avi mp4 m4v mov wmv mpg mpeg ts m2ts vob divx xvid ogm webm flv rmvb iso img"
 ).split()
 
+DEFAULT_AUDIO_EXTENSIONS = "mp3 flac m4a ogg opus ape wav wv wma aac".split()
+DEFAULT_LOSSLESS_EXTENSIONS = "flac ape wav wv".split()
+
 SEARCH_TYPES = {
     "global": C.SEARCH_GLOBAL,
     "local": C.SEARCH_LOCAL,
@@ -63,6 +66,14 @@ class Config:
     max_results: int = 200
     video_extensions: list[str] = field(default_factory=lambda: list(DEFAULT_VIDEO_EXTENSIONS))
     file_type: str = "Video"  # ed2k type filter for tv/movie searches ("" disables)
+    # Music (Lidarr): ed2k type filter, accepted audio extensions (anything
+    # else, archives included, is dropped), which of them count as lossless
+    # (Audio/Lossless instead of Audio/MP3), and the keyword search behind
+    # an empty music feed.
+    music_file_type: str = "Audio"
+    audio_extensions: list[str] = field(default_factory=lambda: list(DEFAULT_AUDIO_EXTENSIONS))
+    lossless_extensions: list[str] = field(default_factory=lambda: list(DEFAULT_LOSSLESS_EXTENSIONS))
+    music_rss_query: str = "flac"
     indexer_name: str = "amularr"
     # Keyword search used to answer RSS-style requests (no q) when nothing
     # has been searched recently; Prowlarr rejects an indexer whose test
@@ -115,6 +126,8 @@ class Config:
             raise ValueError(f"AMULARR_SEARCH_TYPE must be one of {', '.join(SEARCH_TYPES)}")
         extensions = _env("AMULARR_VIDEO_EXTENSIONS")
         languages = _env("AMULARR_WANTED_TITLE_LANGUAGES")
+        audio_ext = _env("AMULARR_AUDIO_EXTENSIONS")
+        lossless_ext = _env("AMULARR_LOSSLESS_EXTENSIONS")
         cfg = cls(
             ec_host=_env("AMULE_EC_HOST", "127.0.0.1"),
             ec_port=_env_int("AMULE_EC_PORT", 4712),
@@ -132,6 +145,10 @@ class Config:
             max_results=_env_int("AMULARR_MAX_RESULTS", 200),
             video_extensions=extensions.replace(",", " ").split() if extensions else list(DEFAULT_VIDEO_EXTENSIONS),
             file_type=_env("AMULARR_FILE_TYPE", "Video"),
+            music_file_type=_env("AMULARR_MUSIC_FILE_TYPE", "Audio"),
+            audio_extensions=audio_ext.replace(",", " ").split() if audio_ext else list(DEFAULT_AUDIO_EXTENSIONS),
+            lossless_extensions=lossless_ext.replace(",", " ").split() if lossless_ext else list(DEFAULT_LOSSLESS_EXTENSIONS),
+            music_rss_query=_env("AMULARR_MUSIC_RSS_QUERY", "flac"),
             indexer_name=_env("AMULARR_INDEXER_NAME", "amularr"),
             rss_query=_env("AMULARR_RSS_QUERY", "1080p"),
             download_volume_factor=_env("AMULARR_DOWNLOAD_VOLUME_FACTOR", "0.25"),
@@ -158,6 +175,8 @@ class Config:
         )
         if cfg.file_type.lower() in ("", "any", "none"):
             cfg.file_type = ""
+        if cfg.music_file_type.lower() in ("", "any", "none"):
+            cfg.music_file_type = ""
         if not cfg.ec_password and not cfg.ec_password_md5:
             raise ValueError("AMULE_EC_PASSWORD or AMULE_EC_PASSWORD_MD5 is required")
         return cfg

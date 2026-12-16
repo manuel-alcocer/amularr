@@ -152,3 +152,58 @@ def test_pagination():
     root = ET.fromstring(resp.body)
     assert [i.findtext("title") for i in root.findall("channel/item")] == ["f1.mkv", "f2.mkv"]
     assert root.find("channel/torznab:response", NS).get("offset") == "1"
+
+
+def test_caps_advertise_music():
+    api, _ = make_api()
+    root = ET.fromstring(api.handle({"t": "caps"}).body)
+    music = root.find("searching/music-search")
+    assert music.get("available") == "yes"
+    assert music.get("supportedParams") == "q,artist,album"
+    assert {"3000", "3010", "3040"} <= {c.get("id") for c in root.iter("category")} | {s.get("id") for s in root.iter("subcat")}
+
+
+def test_music_query_from_artist_and_album():
+    assert torznab.build_queries("music", "", None, None, None, "Héroes del Silencio", "Senderos de traición") == [
+        "Héroes del Silencio Senderos de traición"
+    ]
+    assert torznab.build_queries("music", "Extremoduro Agila", None, None, None) == ["Extremoduro Agila"]
+    assert torznab.build_queries("music", "", None, None, None) == []
+
+
+def test_music_search_keeps_audio_and_classifies_lossless():
+    results = [
+        make_result(H1, "Extremoduro - Agila (1996).flac", 400_000_000, sources=4),
+        make_result(H2, "Extremoduro - Agila (1996) [320kbps].mp3", 120_000_000, sources=9),
+        make_result(H3, "Extremoduro - Agila (1996).rar", 110_000_000, sources=20),
+    ]
+    api, ec = make_api(results)
+    resp = api.handle({"t": "music", "artist": "Extremoduro", "album": "Agila", "cat": "3000,3010,3040"})
+    assert ec.searches == [("Extremoduro Agila", ec.searches[0][1], "Audio")]
+    items = ET.fromstring(resp.body).findall("channel/item")
+    assert [(i.findtext("title"), i.findtext("category")) for i in items] == [
+        ("Extremoduro - Agila (1996) [320kbps].mp3", "3010"),
+        ("Extremoduro - Agila (1996).flac", "3040"),
+    ]
+
+
+def test_audio_alias_and_generic_search_with_audio_cats():
+    api, ec = make_api([make_result(H1, "Song.mp3", 5_000_000)])
+    assert len(ET.fromstring(api.handle({"t": "audio", "q": "Song"}).body).findall("channel/item")) == 1
+    resp = api.handle({"t": "search", "q": "Song", "cat": "3000"})
+    assert ec.searches[-1][2] == "Audio"
+    assert ET.fromstring(resp.body).find("channel/item/category").text == "3010"
+
+
+def test_empty_music_feed_uses_music_rss_query():
+    api, ec = make_api([make_result(H1, "Album.flac", 300_000_000)])
+    resp = api.handle({"t": "music", "cat": "3000"})
+    assert ec.searches[0][0] == "flac"
+    assert ec.searches[0][2] == "Audio"
+    assert len(ET.fromstring(resp.body).findall("channel/item")) == 1
+
+
+def test_video_requests_ignore_audio_files():
+    api, _ = make_api([make_result(H1, "Dark 3x03.mp3", 5_000_000), make_result(H2, "Dark 3x03.mkv", 900_000_000)])
+    items = ET.fromstring(api.handle({"t": "tvsearch", "q": "Dark", "season": "3", "ep": "3"}).body).findall("channel/item")
+    assert [i.findtext("title") for i in items] == ["Dark 3x03.mkv"]

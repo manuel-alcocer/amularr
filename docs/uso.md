@@ -134,6 +134,24 @@ volverán a descargar desde aMule lo que ya tenías por torrent.
 los valores enviados (`0.5` → `Halfleech`, `2` de subida → `DoubleUpload`)
 si un tracker privado tuyo ya usa `Freeleech75`.
 
+### Música (Lidarr)
+
+amularr anuncia `music-search` (`artist`, `album`) y las categorías
+`3000 Audio`, `3010 Audio/MP3` y `3040 Audio/Lossless`, así que Prowlarr
+también lo sincroniza con Lidarr. Una búsqueda de música lanza en ed2k
+`<artista> <álbum>` con el tipo `Audio` y solo devuelve ficheros de audio
+(flac, ape, wav y wv van a Lossless; el resto, a MP3). Los `.rar`/`.zip`
+se descartan porque Lidarr no los descomprime.
+
+En el cliente de descarga de Lidarr la categoría va en *Music Category*
+(por ejemplo `lidarr`) y Lidarr tiene que ver el directorio Incoming de
+aMule en la misma ruta que Sonarr y Radarr.
+
+Ojo: en ed2k la música suele ir en pistas sueltas o comprimida. Lidarr solo
+importa un fichero si casa con pistas del álbum, así que amularr sirve sobre
+todo para álbumes publicados como un único fichero o para completar pistas;
+para discos enteros conviene tener también algún indexer de torrents.
+
 ## 5. Búsquedas de pendientes (capturas automáticas)
 
 ed2k/Kad no tiene un feed de "novedades", así que la respuesta RSS por sí

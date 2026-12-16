@@ -6,7 +6,7 @@
   <img src="docs/img/amularr.en.svg" alt="amularr: Prowlarr, Sonarr and Radarr on one side, aMule on the other; amularr in between as a Torznab indexer and qBittorrent client talking EC to aMule; the finished file comes back through the Incoming directory" width="860">
 </p>
 
-Bridge between the *arr stack (Prowlarr, Sonarr, Radarr) and aMule.
+Bridge between the *arr stack (Prowlarr, Sonarr, Radarr, Lidarr) and aMule.
 
 It speaks aMule's External Connections (EC) protocol natively (no
 `amulecmd` parsing) and exposes two HTTP facades:
@@ -64,6 +64,9 @@ Environment variables:
 | `AMULARR_MIN_SOURCES` | `1` | Drop results with fewer sources |
 | `AMULARR_MAX_RESULTS` | `200` | Torznab page size cap |
 | `AMULARR_RSS_QUERY` | `1080p` | Keyword search answering RSS requests (no `q`) when nothing was searched recently |
+| `AMULARR_MUSIC_RSS_QUERY` | `flac` | Same for the music feed (Lidarr) |
+| `AMULARR_MUSIC_FILE_TYPE` | `Audio` | ed2k type of music searches (`any` disables it) |
+| `AMULARR_AUDIO_EXTENSIONS` / `AMULARR_LOSSLESS_EXTENSIONS` | mp3 flac m4a ... / flac ape wav wv | Extensions accepted for music, and which of them go to `Audio/Lossless` instead of `Audio/MP3` |
 | `AMULARR_DOWNLOAD_VOLUME_FACTOR` / `AMULARR_UPLOAD_VOLUME_FACTOR` | `0.25` / `1` | Torznab factors Sonarr/Radarr turn into the `Freeleech75` indexer flag, to score aMule above torrents (see [usage](docs/en/usage.md)) |
 | `AMULARR_FILE_TYPE` | `Video` | ed2k type filter for TV/movie searches (`any` disables) |
 | `AMULARR_VIDEO_EXTENSIONS` | mkv avi mp4 ... | Extensions accepted for TV/movie categories |

@@ -131,6 +131,24 @@ through torrents.
 the values sent (`0.5` → `Halfleech`, upload `2` → `DoubleUpload`) if a
 private tracker of yours already uses `Freeleech75`.
 
+### Music (Lidarr)
+
+amularr advertises `music-search` (`artist`, `album`) and the categories
+`3000 Audio`, `3010 Audio/MP3` and `3040 Audio/Lossless`, so Prowlarr syncs
+it to Lidarr too. A music search runs `<artist> <album>` on ed2k with type
+`Audio` and returns audio files only (flac, ape, wav and wv go to Lossless,
+the rest to MP3). `.rar`/`.zip` files are dropped because Lidarr does not
+unpack them.
+
+In Lidarr's download client the category goes in *Music Category* (for
+example `lidarr`), and Lidarr must see aMule's Incoming directory at the
+same path as Sonarr and Radarr.
+
+Mind that music on ed2k is mostly single tracks or archives. Lidarr only
+imports a file that matches tracks of the album, so amularr is mostly useful
+for albums shared as one file or to fill in tracks; for whole records keep a
+torrent indexer as well.
+
 ## 5. Wanted-list searches (automatic grabs)
 
 ed2k/Kad has no "recent releases" feed, so the RSS answer alone can never
