@@ -102,9 +102,20 @@ class Config:
     wanted_page_size: int = 200
     wanted_title_languages: list[str] = field(default_factory=lambda: ["spanish"])
 
+    # Music results that share "Artist - Album - NN -" are also offered as
+    # one virtual album of at least this many tracks (0 turns it off).
+    album_min_tracks: int = 3
+
     # qBittorrent emulation
     qbt_username: str | None = None
     qbt_password: str | None = None
+    # A real qBittorrent behind amularr: everything that is not an ed2k
+    # download (other magnets, .torrent files, their hashes) is forwarded
+    # to it and both lists are merged, so a client with room for a single
+    # qBittorrent (Aurral) gets ed2k and BitTorrent at once.
+    qbt_upstream_url: str | None = None
+    qbt_upstream_username: str | None = None
+    qbt_upstream_password: str | None = None
     # Incoming directory as seen by Sonarr/Radarr (reported in content_path).
     incoming_dir: str | None = None
     # Incoming directory as seen by amularr itself (used to detect finished files).
@@ -164,6 +175,10 @@ class Config:
             wanted_max_titles=_env_int("AMULARR_WANTED_MAX_TITLES", 3),
             wanted_page_size=_env_int("AMULARR_WANTED_PAGE_SIZE", 200),
             wanted_title_languages=languages.replace(",", " ").split() if languages else ["spanish"],
+            album_min_tracks=_env_int("AMULARR_ALBUM_MIN_TRACKS", 3),
+            qbt_upstream_url=(_env("AMULARR_QBT_UPSTREAM_URL") or "").rstrip("/") or None,
+            qbt_upstream_username=_env("AMULARR_QBT_UPSTREAM_USERNAME"),
+            qbt_upstream_password=_env("AMULARR_QBT_UPSTREAM_PASSWORD"),
             qbt_username=_env("AMULARR_QBT_USERNAME"),
             qbt_password=_env("AMULARR_QBT_PASSWORD"),
             incoming_dir=_env("AMULARR_INCOMING_DIR"),

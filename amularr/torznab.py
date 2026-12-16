@@ -16,10 +16,11 @@ from dataclasses import dataclass
 from email.utils import formatdate
 from urllib.parse import quote
 
+from .albums import Album, group_albums
 from .config import Config
 from .ec import SearchResult
 from .search import SearchService
-from .state import ed2k_to_btih
+from .state import State, ed2k_to_btih
 from .wanted import SOURCE_MOVIES, SOURCE_TV, WantedSearcher
 from .web import Response
 
@@ -60,8 +61,9 @@ _RE_EPISODE = re.compile(
 _RE_CLEAN = re.compile(r"[^\w\s\-]", re.UNICODE)
 
 
-def magnet_link(result: SearchResult) -> str:
-    return f"magnet:?xt=urn:btih:{ed2k_to_btih(result.hash)}&dn={quote(result.name, safe='')}&xl={result.size}"
+def magnet_link(result: SearchResult | Album) -> str:
+    btih = result.btih if isinstance(result, Album) else ed2k_to_btih(result.hash)
+    return f"magnet:?xt=urn:btih:{btih}&dn={quote(result.name, safe='')}&xl={result.size}"
 
 
 def clean_query(text: str) -> str:
@@ -166,10 +168,20 @@ def cat_allowed(parent: int, sub: int, cats: set[int]) -> bool:
 
 @dataclass
 class Item:
-    result: SearchResult
+    result: SearchResult | Album
     parent: int
     sub: int
     seen: float | None = None  # epoch seconds of the first sighting (feed pubDate)
+
+    @property
+    def btih(self) -> str:
+        r = self.result
+        return r.btih if isinstance(r, Album) else ed2k_to_btih(r.hash)
+
+    @property
+    def guid(self) -> str:
+        r = self.result
+        return f"amularr-album:{r.btih}" if isinstance(r, Album) else r.ed2k_link
 
 
 # ----------------------------------------------------------------------
@@ -216,7 +228,7 @@ def results_xml(items: list[Item], config: Config, offset: int, total: int) -> b
         magnet = magnet_link(r)
         node = ET.SubElement(channel, "item")
         ET.SubElement(node, "title").text = r.name
-        ET.SubElement(node, "guid", isPermaLink="false").text = r.ed2k_link
+        ET.SubElement(node, "guid", isPermaLink="false").text = item.guid
         ET.SubElement(node, "link").text = magnet
         ET.SubElement(node, "pubDate").text = formatdate(item.seen, usegmt=True) if item.seen else now
         ET.SubElement(node, "size").text = str(r.size)
@@ -229,7 +241,7 @@ def results_xml(items: list[Item], config: Config, offset: int, total: int) -> b
             ("seeders", str(r.sources)),
             ("peers", str(r.sources)),
             ("leechers", "0"),
-            ("infohash", ed2k_to_btih(r.hash)),
+            ("infohash", item.btih),
             ("magneturl", magnet),
             ("downloadvolumefactor", config.download_volume_factor),
             ("uploadvolumefactor", config.upload_volume_factor),
@@ -245,10 +257,11 @@ def results_xml(items: list[Item], config: Config, offset: int, total: int) -> b
 
 
 class TorznabAPI:
-    def __init__(self, search: SearchService, config: Config, wanted: WantedSearcher | None = None):
+    def __init__(self, search: SearchService, config: Config, wanted: WantedSearcher | None = None, state: State | None = None):
         self.search = search
         self.config = config
         self.wanted = wanted or WantedSearcher(search, config)
+        self.state = state
 
     def handle(self, params: dict[str, str]) -> Response:
         cfg = self.config
@@ -299,6 +312,8 @@ class TorznabAPI:
                 results = self.search.search(cfg.rss_query, file_type=file_type)
 
         items = self._filter(results, domain, cats)
+        if domain == DOMAIN_MUSIC and queries:
+            items += self._albums(items, params, cats)
         items.sort(key=lambda i: (-i.result.sources, i.result.name.lower()))
         total = len(items)
         page = items[offset : offset + limit]
@@ -348,6 +363,34 @@ class TorznabAPI:
                 continue
             items.append(Item(r, parent, sub, self.search.first_seen(r.hash)))
         return items
+
+
+    def _albums(self, items: list[Item], params: dict[str, str], cats: set[int]) -> list[Item]:
+        """Virtual albums gathered from the single-track items."""
+        cfg = self.config
+        if cfg.album_min_tracks <= 0:
+            return []
+        tracks = [i.result for i in items if isinstance(i.result, SearchResult)]
+        albums = group_albums(
+            tracks,
+            artist=params.get("artist") or "",
+            album=params.get("album") or "",
+            query=params.get("q") or "",
+            min_tracks=cfg.album_min_tracks,
+        )
+        lossless = frozenset(cfg.lossless_extensions)
+        out: list[Item] = []
+        for album in albums:
+            sub = CAT_AUDIO_LOSSLESS if album.extension in lossless else CAT_AUDIO_MP3
+            if not cat_allowed(CAT_AUDIO, sub, cats):
+                continue
+            seen = [s for s in (self.search.first_seen(f.hash) for f in album.files) if s]
+            out.append(Item(album, CAT_AUDIO, sub, max(seen) if seen else None))
+        if out and self.state is not None:
+            self.state.remember_albums([i.result for i in out])
+        for item in out:
+            log.info("virtual album %s: %d tracks, %d sources", item.result.name, len(item.result.files), item.result.sources)
+        return out
 
 
 def _int(value: str | None, default: int) -> int:

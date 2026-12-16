@@ -18,6 +18,9 @@ from dataclasses import asdict, dataclass, field
 log = logging.getLogger(__name__)
 
 BTIH_SUFFIX = "00000000"
+# Virtual albums offered by the Torznab feed, kept so a grab can be served
+# after a restart. Only the most recently seen ones are kept.
+MAX_ALBUMS = 1000
 
 
 def ed2k_to_btih(ed2k_hash: str) -> str:
@@ -45,12 +48,25 @@ class Download:
     added_on: int = field(default_factory=lambda: int(time.time()))
     completed_on: int = 0
     paused: bool = False
+    # Virtual album: one entry per track, {"ed2k", "name", "size", "wanted",
+    # "done"}; empty for a single file. ``ed2k`` is then "" and ``name`` is
+    # the folder the finished tracks are gathered in.
+    files: list[dict] = field(default_factory=list)
+    tags: list[str] = field(default_factory=list)
+
+    @property
+    def is_album(self) -> bool:
+        return bool(self.files)
 
     @property
     def ed2k_link(self) -> str:
-        from urllib.parse import quote
+        return ed2k_link(self.name, self.size, self.ed2k)
 
-        return f"ed2k://|file|{quote(self.name, safe='')}|{self.size}|{self.ed2k}|/"
+
+def ed2k_link(name: str, size: int, ed2k: str) -> str:
+    from urllib.parse import quote
+
+    return f"ed2k://|file|{quote(name, safe='')}|{size}|{ed2k.upper()}|/"
 
 
 class State:
@@ -59,6 +75,8 @@ class State:
         self._lock = threading.RLock()
         self.downloads: dict[str, Download] = {}
         self.categories: dict[str, str] = {}  # name -> save path ("" = default)
+        self.tags: list[str] = []
+        self.albums: dict[str, dict] = {}  # btih -> {"name", "files", "seen"}
         self._load()
 
     # ------------------------------------------------------------------
@@ -80,6 +98,8 @@ class State:
                 continue
             self.downloads[dl.hash] = dl
         self.categories = dict(raw.get("categories", {}))
+        self.tags = list(raw.get("tags", []))
+        self.albums = dict(raw.get("albums", {}))
         log.info("loaded %d downloads and %d categories from %s", len(self.downloads), len(self.categories), self.path)
 
     def save(self) -> None:
@@ -89,6 +109,8 @@ class State:
             data = {
                 "downloads": [asdict(d) for d in self.downloads.values()],
                 "categories": self.categories,
+                "tags": self.tags,
+                "albums": self.albums,
             }
             directory = os.path.dirname(os.path.abspath(self.path))
             os.makedirs(directory, exist_ok=True)
@@ -112,11 +134,17 @@ class State:
             if existing is not None:
                 if download.category:
                     existing.category = download.category
+                for tag in download.tags:
+                    if tag not in existing.tags:
+                        existing.tags.append(tag)
                 self.save()
                 return existing
             self.downloads[download.hash] = download
             if download.category and download.category not in self.categories:
                 self.categories[download.category] = ""
+            for tag in download.tags:
+                if tag not in self.tags:
+                    self.tags.append(tag)
             self.save()
             return download
 
@@ -129,6 +157,54 @@ class State:
             if dl.ed2k == ed2k:
                 return dl
         return None
+
+    # ------------------------------------------------------------------
+    # Virtual albums
+
+    def remember_albums(self, albums: list) -> None:
+        """Record the virtual albums a feed offered (albums.Album)."""
+        now = int(time.time())
+        with self._lock:
+            changed = False
+            for album in albums:
+                entry = self.albums.get(album.btih)
+                if entry is None:
+                    self.albums[album.btih] = {
+                        "name": album.name,
+                        "files": [{"ed2k": f.hash.upper(), "name": f.name, "size": f.size} for f in album.files],
+                        "seen": now,
+                    }
+                    changed = True
+                elif now - entry.get("seen", 0) > 3600:
+                    entry["seen"] = now
+                    changed = True
+            if len(self.albums) > MAX_ALBUMS:
+                newest = sorted(self.albums.items(), key=lambda kv: -kv[1].get("seen", 0))[:MAX_ALBUMS]
+                self.albums = dict(newest)
+                changed = True
+            if changed:
+                self.save()
+
+    def album(self, btih: str) -> dict | None:
+        with self._lock:
+            return self.albums.get(btih.lower())
+
+    # ------------------------------------------------------------------
+    # Tags
+
+    def add_tags(self, tags: list[str]) -> None:
+        with self._lock:
+            new = [t for t in tags if t and t not in self.tags]
+            if new:
+                self.tags.extend(new)
+                self.save()
+
+    def delete_tags(self, tags: list[str]) -> None:
+        with self._lock:
+            self.tags = [t for t in self.tags if t not in tags]
+            for dl in self.downloads.values():
+                dl.tags = [t for t in dl.tags if t not in tags]
+            self.save()
 
     def remove(self, btih: str) -> Download | None:
         with self._lock:

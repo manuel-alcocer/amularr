@@ -20,6 +20,8 @@ from .web import Response
 log = logging.getLogger(__name__)
 
 TORZNAB_PATHS = ("/api", "/torznab/api", "/api/torznab", "/torznab")
+# qBittorrent API merged with the upstream qBittorrent (AMULARR_QBT_UPSTREAM_URL).
+UPSTREAM_PREFIX = "/upstream"
 
 
 def parse_form(content_type: str, body: bytes) -> dict[str, str]:
@@ -50,9 +52,20 @@ class Bridge:
         self.torznab = torznab
         self.qbittorrent = qbittorrent
 
-    def dispatch(self, method: str, path: str, query: dict[str, str], form: dict[str, str], cookies: dict[str, str]) -> Response:
+    def dispatch(
+        self,
+        method: str,
+        path: str,
+        query: dict[str, str],
+        form: dict[str, str],
+        cookies: dict[str, str],
+        body: bytes = b"",
+        content_type: str = "",
+    ) -> Response:
         if path.startswith("/api/v2/"):
-            return self.qbittorrent.handle(method, path, query, form, cookies)
+            return self.qbittorrent.handle(method, path, query, form, cookies, body, content_type)
+        if path.startswith(UPSTREAM_PREFIX + "/api/v2/"):
+            return self.qbittorrent.handle(method, path, query, form, cookies, body, content_type, proxy=True)
         if path.rstrip("/") in TORZNAB_PATHS:
             return self.torznab.handle({**query, **form})
         if path == "/ping":
@@ -96,7 +109,9 @@ class Handler(BaseHTTPRequestHandler):
         cookie.load(self.headers.get("Cookie", ""))
         cookies = {k: v.value for k, v in cookie.items()}
         try:
-            response = self.server.bridge.dispatch(method, parts.path, query, form, cookies)  # type: ignore[attr-defined]
+            response = self.server.bridge.dispatch(  # type: ignore[attr-defined]
+                method, parts.path, query, form, cookies, body, self.headers.get("Content-Type", "")
+            )
         except Exception:  # noqa: BLE001 - last-resort handler
             log.exception("unhandled error serving %s %s", method, self.path)
             response = Response.text("Internal Server Error", 500)

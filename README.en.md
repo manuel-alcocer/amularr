@@ -75,6 +75,9 @@ Environment variables:
 | `AMULARR_AMULE_CATEGORIES` | `true` | Create the Sonarr/Radarr category (`tv-sonarr`, `radarr`...) in aMule and assign it to every download |
 | `AMULARR_STATE_FILE` | `/data/amularr-state.json` | Persistent state |
 | `AMULARR_QBT_USERNAME` / `AMULARR_QBT_PASSWORD` | | Optional credentials for the qBittorrent facade |
+| `AMULARR_ALBUM_MIN_TRACKS` | `3` | Fewest tracks of a virtual music album (`0` = no albums) |
+| `AMULARR_QBT_UPSTREAM_URL` | | Real qBittorrent that gets everything not ed2k (proxy mode, for Aurral) |
+| `AMULARR_QBT_UPSTREAM_USERNAME` / `AMULARR_QBT_UPSTREAM_PASSWORD` | | Its login, if it asks for one |
 | `AMULARR_LOG_LEVEL` | `INFO` | Logging level |
 | `AMULARR_SONARR_URL` / `AMULARR_SONARR_API_KEY` | | Enable wanted-list searches for Sonarr (see [docs/usage.md](docs/en/usage.md)) |
 | `AMULARR_RADARR_URL` / `AMULARR_RADARR_API_KEY` | | Enable wanted-list searches for Radarr |

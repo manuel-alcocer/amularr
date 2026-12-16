@@ -144,10 +144,52 @@ In Lidarr's download client the category goes in *Music Category* (for
 example `lidarr`), and Lidarr must see aMule's Incoming directory at the
 same path as Sonarr and Radarr.
 
-Mind that music on ed2k is mostly single tracks or archives. Lidarr only
-imports a file that matches tracks of the album, so amularr is mostly useful
-for albums shared as one file or to fill in tracks; for whole records keep a
-torrent indexer as well.
+#### Virtual albums
+
+On ed2k music is shared track by track, while Lidarr and Aurral ask for
+whole records. So, besides single tracks, amularr offers **virtual albums**:
+results sharing the prefix before the track number and the extension
+(`Dua Lipa - Future Nostalgia - 05 - Levitating.flac`) are gathered into one
+release, `Dua Lipa - Future Nostalgia [FLAC]`, with an info hash of its own
+(ending in `a1b00000`). The prefix must hold the searched album title; a
+track shared under several hashes keeps the best seeded one, and the album's
+seeders are those of its rarest track.
+
+Once grabbed, each track is an aMule download and the "torrent" lists one
+file per track (`torrents/files`). Finished tracks are gathered (hard link,
+else copy) in `<Incoming>/<album name>/`, the `content_path` the client sees;
+the original stays shared in Incoming. Tracks can be picked with
+`torrents/filePrio` (priority 0 = skip), and `stopCondition=MetadataReceived`
+is honoured: nothing reaches aMule before `start`. A track aMule loses (a
+restart) is handed over again.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `AMULARR_ALBUM_MIN_TRACKS` | `3` | Fewest tracks for a virtual album (`0` turns them off) |
+
+amularr must be able to write to Incoming (`AMULARR_LOCAL_INCOMING_DIR`) to
+gather the tracks.
+
+### Aurral and a real qBittorrent behind
+
+Aurral takes a single qBittorrent. With `AMULARR_QBT_UPSTREAM_URL` amularr
+also serves the qBittorrent API under `/upstream` (in Aurral, URL
+`http://amularr:8080/upstream`), and there it acts as a proxy: ed2k work (`ed2k://` links, amularr magnets) stays with it,
+and everything else (other magnets, `.torrent` files, calls on their hashes,
+version, preferences) goes to the real qBittorrent. Lists (`torrents/info`,
+`sync/maindata`, categories, tags) merge both. The plain URL (without
+`/upstream`) stays aMule-only: Sonarr, Radarr and Lidarr, which already have
+the real qBittorrent as another client, would see its torrents twice.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `AMULARR_QBT_UPSTREAM_URL` | | URL of the real qBittorrent (`http://qbittorrent:8080`) |
+| `AMULARR_QBT_UPSTREAM_USERNAME` / `AMULARR_QBT_UPSTREAM_PASSWORD` | | Its login, if it asks for one |
+
+Tags (`tags`, `addTags`, `removeTags`, `createTags`, `deleteTags` and the
+`tag` filter of `torrents/info`) work on aMule downloads too: Aurral tracks
+its downloads with them. Aurral must see Incoming at the same path amularr
+reports (`AMULARR_INCOMING_DIR`).
 
 ## 5. Wanted-list searches (automatic grabs)
 

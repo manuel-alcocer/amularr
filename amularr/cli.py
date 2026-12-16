@@ -14,6 +14,7 @@ from .qbittorrent import QBittorrentAPI
 from .search import SearchService
 from .state import State
 from .torznab import TorznabAPI
+from .upstream import Upstream
 from .wanted import WantedSearcher
 
 
@@ -29,8 +30,12 @@ def build_bridge(config: Config) -> Bridge:
     state = State(config.state_file)
     search = SearchService(ec, config)
     wanted = WantedSearcher(search, config)
-    torznab = TorznabAPI(search, config, wanted)
-    qbittorrent = QBittorrentAPI(ec, state, search, config)
+    torznab = TorznabAPI(search, config, wanted, state)
+    upstream = None
+    if config.qbt_upstream_url:
+        upstream = Upstream(config.qbt_upstream_url, config.qbt_upstream_username, config.qbt_upstream_password)
+        logging.getLogger("amularr").info("non-ed2k torrents go to the qBittorrent at %s", config.qbt_upstream_url)
+    qbittorrent = QBittorrentAPI(ec, state, search, config, upstream)
     return Bridge(config, ec, torznab, qbittorrent)
 
 

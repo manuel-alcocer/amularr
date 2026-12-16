@@ -4,23 +4,37 @@ Sonarr and Radarr talk to this as if it were qBittorrent. Magnet links
 produced by ``torznab.py`` are converted back into ed2k links and handed
 to aMule; the download list is rebuilt from aMule's queue plus the
 bridge's own state file.
+
+A virtual album (see ``albums.py``) is one "torrent" whose files are its
+tracks: each track is its own ed2k download, and finished tracks are
+gathered (hard link, else copy) in ``<incoming>/<album name>/``.
+
+With an upstream qBittorrent configured, the API is also served under
+``/upstream/api/v2/``: there whatever is not an ed2k download is
+forwarded to the real qBittorrent and the lists of both are merged. The
+plain ``/api/v2/`` stays aMule-only, for apps that already have the real
+qBittorrent as another client (they would see its torrents twice).
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import secrets
+import shutil
 import threading
 import time
 from dataclasses import dataclass
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
+from .albums import is_album_hash
 from .config import Config
 from .ec import ECClient, ECError, QueuedFile
 from .ec import codes as C
 from .search import SearchService
-from .state import Download, State, btih_to_ed2k
+from .state import BTIH_SUFFIX, Download, State, btih_to_ed2k, ed2k_link
+from .upstream import Upstream, UpstreamError
 from .web import Response
 
 log = logging.getLogger(__name__)
@@ -41,6 +55,20 @@ STATE_COMPLETED = "pausedUP"
 STATE_ERROR = "error"
 STATE_MISSING = "missingFiles"
 STATE_METADATA = "metaDL"
+# Seconds a download may show nothing in aMule's queue before it counts
+# as missing (aMule takes a moment to list a new link).
+MISSING_GRACE = 120
+
+# Routes answered by the upstream qBittorrent alone.
+UPSTREAM_ONLY = {"app/version", "app/buildInfo", "app/preferences", "app/setPreferences", "app/defaultSavePath", "transfer/info"}
+# Routes applied to both sides.
+BOTH_SIDES = {
+    "torrents/createCategory",
+    "torrents/editCategory",
+    "torrents/removeCategories",
+    "torrents/createTags",
+    "torrents/deleteTags",
+}
 
 
 @dataclass
@@ -67,11 +95,12 @@ def parse_magnet(link: str) -> Magnet:
 
 
 class QBittorrentAPI:
-    def __init__(self, ec: ECClient, state: State, search: SearchService, config: Config):
+    def __init__(self, ec: ECClient, state: State, search: SearchService, config: Config, upstream: Upstream | None = None):
         self.ec = ec
         self.state = state
         self.search = search
         self.config = config
+        self.upstream = upstream
         self._sessions: set[str] = set()
         self._category_lock = threading.Lock()
         self._category_failures: dict[str, float] = {}
@@ -80,8 +109,18 @@ class QBittorrentAPI:
     # Dispatch
     # ------------------------------------------------------------------
 
-    def handle(self, method: str, path: str, query: dict[str, str], form: dict[str, str], cookies: dict[str, str]) -> Response:
-        route = path[len("/api/v2/") :].strip("/")
+    def handle(
+        self,
+        method: str,
+        path: str,
+        query: dict[str, str],
+        form: dict[str, str],
+        cookies: dict[str, str],
+        body: bytes = b"",
+        content_type: str = "",
+        proxy: bool = False,
+    ) -> Response:
+        route = path[path.index("/api/v2/") + len("/api/v2/") :].strip("/")
         params = {**query, **form}
 
         if route == "auth/login":
@@ -92,7 +131,17 @@ class QBittorrentAPI:
             return Response.text(API_VERSION)
         if self.config.qbt_auth_enabled and cookies.get("SID") not in self._sessions:
             return Response.text("Forbidden", 403)
+        if proxy and self.upstream is not None:
+            try:
+                return self._proxy(method, route, query, form, params, body, content_type)
+            except UpstreamError as exc:
+                log.error("upstream qBittorrent: %s", exc)
+                if route in UPSTREAM_ONLY:
+                    return self._local(method, route, params)
+                return Response.text(f"upstream qBittorrent: {exc}", 502)
+        return self._local(method, route, params)
 
+    def _local(self, method: str, route: str, params: dict[str, str]) -> Response:
         handler = getattr(self, "_route_" + route.replace("/", "_"), None)
         if handler is None:
             log.debug("unhandled qBittorrent endpoint %s %s", method, route)
@@ -110,6 +159,99 @@ class QBittorrentAPI:
         sid = secrets.token_urlsafe(24)
         self._sessions.add(sid)
         return Response(200, b"Ok.", "text/plain; charset=utf-8", [("Set-Cookie", f"SID={sid}; Path=/; HttpOnly")])
+
+    # ------------------------------------------------------------------
+    # Upstream qBittorrent
+    # ------------------------------------------------------------------
+
+    def _is_local_url(self, url: str) -> bool:
+        if url.lower().startswith("ed2k://"):
+            return True
+        try:
+            btih = parse_magnet(url).btih
+        except ValueError:
+            return False
+        return btih.endswith(BTIH_SUFFIX) or is_album_hash(btih)
+
+    def _proxy(self, method, route, query, form, params, body, content_type) -> Response:
+        up = self.upstream
+        assert up is not None
+        if route in UPSTREAM_ONLY or not route.startswith(("torrents/", "sync/")):
+            return up.request(method, route, params=query, body=body if method == "POST" else None, content_type=content_type)
+        if route == "torrents/add":
+            return self._proxy_add(method, query, form, params, body, content_type)
+        if route == "torrents/info":
+            return Response.json(self._local_json(route, params, []) + self._upstream_json("GET", route, params, []))
+        if route == "torrents/categories":
+            return Response.json({**self._upstream_json("GET", route, params, {}), **self._local_json(route, params, {})})
+        if route == "torrents/tags":
+            remote = self._upstream_json("GET", route, params, [])
+            return Response.json(remote + [t for t in self._local_json(route, params, []) if t not in remote])
+        if route == "sync/maindata":
+            local = self._local_json(route, params, {})
+            remote = self._upstream_json("GET", route, {"rid": "0"}, {})
+            local["torrents"] = {**remote.get("torrents", {}), **local.get("torrents", {})}
+            local["categories"] = {**remote.get("categories", {}), **local.get("categories", {})}
+            local["tags"] = remote.get("tags", []) + [t for t in local.get("tags", []) if t not in remote.get("tags", [])]
+            local["server_state"] = remote.get("server_state", local.get("server_state", {}))
+            return Response.json(local)
+        if route in BOTH_SIDES:
+            self._local(method, route, params)
+            return up.request(method, route, params=params)
+        key = "hashes" if "hashes" in params else "hash" if "hash" in params else None
+        if key is None:
+            return up.request(method, route, params=params)
+        raw = params[key]
+        if raw == "all":
+            self._local(method, route, params)
+            return up.request(method, route, params=params)
+        hashes = [h.strip().lower() for h in raw.split("|") if h.strip()]
+        mine = [h for h in hashes if self.state.get(h) is not None]
+        theirs = [h for h in hashes if h not in mine]
+        response = None
+        if mine:
+            response = self._local(method, route, {**params, key: "|".join(mine)})
+        if theirs or response is None:
+            response = up.request(method, route, params={**params, key: "|".join(theirs)})
+        return response
+
+    def _proxy_add(self, method, query, form, params, body, content_type) -> Response:
+        up = self.upstream
+        assert up is not None
+        if "torrents" in form:
+            # A .torrent upload is never an ed2k download.
+            return up.request(method, "torrents/add", params=query, body=body, content_type=content_type)
+        urls = [u.strip() for u in params.get("urls", "").replace("\r", "").split("\n") if u.strip()]
+        local = [u for u in urls if self._is_local_url(u)]
+        remote = [u for u in urls if u not in local]
+        responses = []
+        if local:
+            responses.append(self._local(method, "torrents/add", {**params, "urls": "\n".join(local)}))
+        if remote or not local:
+            responses.append(up.request("POST", "torrents/add", params={**params, "urls": "\n".join(remote)}))
+        for response in responses:
+            if response.status == 200 and b"Fails" not in response.body:
+                return response
+        return responses[-1]
+
+    def _local_json(self, route: str, params: dict[str, str], default):
+        response = self._local("GET", route, params)
+        return json.loads(response.body) if response.status == 200 else default
+
+    def _upstream_json(self, method: str, route: str, params: dict[str, str], default):
+        assert self.upstream is not None
+        try:
+            response = self.upstream.request(method, route, params=params)
+        except UpstreamError as exc:
+            log.warning("upstream qBittorrent left out of %s: %s", route, exc)
+            return default
+        if response.status != 200:
+            log.warning("upstream qBittorrent answered %s with HTTP %d", route, response.status)
+            return default
+        try:
+            return json.loads(response.body)
+        except ValueError:
+            return default
 
     # ------------------------------------------------------------------
     # app/*
@@ -177,7 +319,7 @@ class QBittorrentAPI:
                 "full_update": True,
                 "torrents": {i["hash"]: i for i in items},
                 "categories": self._categories(),
-                "tags": [],
+                "tags": list(self.state.tags),
                 "server_state": {"connection_status": "connected", "dht_nodes": 0},
             }
         )
@@ -194,6 +336,10 @@ class QBittorrentAPI:
         hashes = self._hashes(params)
         if hashes:
             items = [i for i in items if i["hash"] in hashes]
+        tag = params.get("tag")
+        if tag is not None:
+            # An empty tag selects the untagged torrents, as in qBittorrent.
+            items = [i for i in items if (tag in _split_tags(i["tags"]) if tag else not i["tags"])]
         return Response.json(items)
 
     def _route_torrents_properties(self, params) -> Response:
@@ -229,6 +375,25 @@ class QBittorrentAPI:
         item = self._item(params.get("hash", ""))
         if item is None:
             return Response.text("Not Found", 404)
+        dl = self.state.get(item["hash"])
+        if dl is not None and dl.is_album:
+            queue = self._queue()
+            out = []
+            for index, track in enumerate(dl.files):
+                done = self._track_done_bytes(track, queue)
+                out.append(
+                    {
+                        "index": index,
+                        "name": f"{dl.name}/{track['name']}",
+                        "size": track["size"],
+                        "progress": round(done / track["size"], 4) if track["size"] else 0.0,
+                        "priority": 1 if track["wanted"] else 0,
+                        "is_seed": bool(track["done"]),
+                        "piece_range": [0, 0],
+                        "availability": 1 if track["ed2k"] in queue or track["done"] else 0,
+                    }
+                )
+            return Response.json(out)
         return Response.json(
             [
                 {
@@ -243,6 +408,69 @@ class QBittorrentAPI:
                 }
             ]
         )
+
+    def _route_torrents_filePrio(self, params) -> Response:
+        dl = self.state.get(params.get("hash", ""))
+        if dl is None:
+            return Response.text("Not Found", 404)
+        if not dl.is_album:
+            return Response.text("")  # a single file has nothing to choose
+        try:
+            ids = {int(i) for i in params.get("id", "").split("|") if i.strip()}
+            wanted = int(params.get("priority", "1")) > 0
+        except ValueError:
+            return Response.text("Bad id or priority", 400)
+        if any(i < 0 or i >= len(dl.files) for i in ids):
+            return Response.text("Invalid file id", 409)
+        queue = self._queue()
+        for i in ids:
+            track = dl.files[i]
+            track["wanted"] = wanted
+            qf = queue.get(track["ed2k"])
+            if not wanted and qf is not None and not qf.is_complete:
+                try:
+                    self.ec.delete(track["ed2k"])
+                except ECError as exc:
+                    log.warning("cannot cancel track %s: %s", track["name"], exc)
+        self.state.update(dl)
+        if wanted and not dl.paused:
+            self._enqueue_tracks(dl)
+        return Response.text("")
+
+    # ------------------------------------------------------------------
+    # tags
+    # ------------------------------------------------------------------
+
+    def _route_torrents_tags(self, params) -> Response:
+        return Response.json(list(self.state.tags))
+
+    def _route_torrents_createTags(self, params) -> Response:
+        self.state.add_tags(_split_tags(params.get("tags", "")))
+        return Response.text("")
+
+    def _route_torrents_deleteTags(self, params) -> Response:
+        self.state.delete_tags(_split_tags(params.get("tags", "")))
+        return Response.text("")
+
+    def _route_torrents_addTags(self, params) -> Response:
+        tags = _split_tags(params.get("tags", ""))
+        self.state.add_tags(tags)
+        for dl in self._selected(params):
+            dl.tags += [t for t in tags if t not in dl.tags]
+            self.state.update(dl)
+        return Response.text("")
+
+    def _route_torrents_removeTags(self, params) -> Response:
+        tags = _split_tags(params.get("tags", ""))
+        for dl in self._selected(params):
+            dl.tags = [t for t in dl.tags if t not in tags] if tags else []
+            self.state.update(dl)
+        return Response.text("")
+
+    def _selected(self, params) -> list[Download]:
+        """Downloads named by ``hashes`` ("all" or empty = every one)."""
+        hashes = self._hashes(params)
+        return [dl for dl in self.state.all() if not hashes or dl.hash in hashes]
 
     def _route_torrents_categories(self, params) -> Response:
         return Response.json(self._categories())
@@ -275,9 +503,10 @@ class QBittorrentAPI:
             if dl is not None:
                 dl.category = category
                 self.state.update(dl)
-                qf = queue.get(dl.ed2k)
-                if qf is not None and not qf.is_complete and qf.category != index:
-                    self._set_amule_category(dl, index)
+                for ed2k in self._ed2k_hashes(dl):
+                    qf = queue.get(ed2k)
+                    if qf is not None and not qf.is_complete and qf.category != index:
+                        self._set_amule_category(dl, index, ed2k)
         return Response.text("")
 
     def _route_torrents_add(self, params) -> Response:
@@ -286,16 +515,22 @@ class QBittorrentAPI:
             return Response.text("Fails.", 415)
         category = params.get("category", "")
         paused = params.get("paused", params.get("stopped", "false")).lower() == "true"
+        # Aurral stops a torrent once its metadata is in, picks files, then
+        # starts it; an ed2k download has its "metadata" right away.
+        paused = paused or params.get("stopCondition", "") == "MetadataReceived"
+        tags = _split_tags(params.get("tags", ""))
         added = 0
         for url in urls:
             try:
-                self._add_magnet(url, category, paused)
+                self._add_magnet(url, category, paused, tags)
                 added += 1
             except (ValueError, ECError) as exc:
                 log.error("cannot add %s: %s", url, exc)
         return Response.text("Ok." if added else "Fails.", 200 if added else 415)
 
-    def _add_magnet(self, url: str, category: str, paused: bool) -> None:
+    def _add_magnet(self, url: str, category: str, paused: bool, tags: list[str] | None = None) -> None:
+        if not url.lower().startswith("ed2k://") and is_album_hash(parse_magnet(url).btih):
+            return self._add_album(parse_magnet(url).btih, category, paused, tags or [])
         if url.lower().startswith("ed2k://"):
             dl = self._download_from_ed2k_link(url, category)
         else:
@@ -320,6 +555,7 @@ class QBittorrentAPI:
             if index:
                 self._set_amule_category(dl, index)
         dl.paused = paused
+        dl.tags = list(tags or [])
         self.state.add(dl)
         if paused:
             try:
@@ -327,6 +563,34 @@ class QBittorrentAPI:
             except ECError as exc:
                 log.warning("cannot pause %s: %s", dl.name, exc)
         log.info("added %s (%d bytes, category %r) to aMule", dl.name, dl.size, category)
+
+    def _add_album(self, btih: str, category: str, paused: bool, tags: list[str]) -> None:
+        album = self.state.album(btih)
+        if album is None:
+            raise ValueError(f"unknown virtual album {btih}: not offered by this amularr")
+        if self.state.get(btih) is not None:
+            raise ValueError(f"{album['name']} is already added")
+        files = [{**f, "wanted": True, "done": False} for f in album["files"]]
+        dl = Download(btih, "", album["name"], sum(f["size"] for f in files), category, files=files, tags=list(tags), paused=paused)
+        if category and category not in self.state.categories:
+            self.state.add_category(category)
+        self.state.add(dl)
+        if not paused:
+            self._enqueue_tracks(dl)
+        log.info("added album %s (%d tracks, category %r, paused=%s)", dl.name, len(files), category, paused)
+
+    def _enqueue_tracks(self, dl: Download) -> None:
+        """Hand the wanted, unfinished tracks of an album to aMule."""
+        index = self._amule_category(dl.category)
+        queue = self._queue()
+        for track in dl.files:
+            if not track["wanted"] or track["done"] or track["ed2k"] in queue:
+                continue
+            try:
+                self.ec.add_link(ed2k_link(track["name"], track["size"], track["ed2k"]), index)
+            except ECError as exc:
+                if "already" not in str(exc).lower():
+                    log.error("cannot add track %s: %s", track["name"], exc)
 
     @staticmethod
     def _download_from_ed2k_link(link: str, category: str) -> Download:
@@ -345,17 +609,18 @@ class QBittorrentAPI:
             dl = self.state.get(btih)
             if dl is None:
                 continue
-            qf = queue.get(dl.ed2k)
-            if qf is not None and not qf.is_complete:
-                try:
-                    self.ec.delete(dl.ed2k)
-                except ECError as exc:
-                    log.warning("cannot cancel %s in aMule: %s", dl.name, exc)
-            elif qf is not None and qf.is_complete and self.config.clear_completed_in_amule:
-                try:
-                    self.ec.clear_completed([qf.ecid])
-                except ECError as exc:
-                    log.debug("cannot clear completed %s: %s", dl.name, exc)
+            for ed2k in self._ed2k_hashes(dl):
+                qf = queue.get(ed2k)
+                if qf is not None and not qf.is_complete:
+                    try:
+                        self.ec.delete(ed2k)
+                    except ECError as exc:
+                        log.warning("cannot cancel %s in aMule: %s", qf.name, exc)
+                elif qf is not None and qf.is_complete and self.config.clear_completed_in_amule:
+                    try:
+                        self.ec.clear_completed([qf.ecid])
+                    except ECError as exc:
+                        log.debug("cannot clear completed %s: %s", qf.name, exc)
             if delete_files:
                 self._delete_local_file(dl)
             self.state.remove(btih)
@@ -365,6 +630,19 @@ class QBittorrentAPI:
     def _delete_local_file(self, dl: Download) -> None:
         local_dir = self._local_incoming_dir()
         if not local_dir:
+            return
+        if dl.is_album:
+            folder = os.path.join(local_dir, dl.name)
+            if os.path.isdir(folder):
+                shutil.rmtree(folder, ignore_errors=True)
+                log.info("deleted %s", folder)
+            for track in dl.files:
+                path = os.path.join(local_dir, track["name"])
+                if os.path.isfile(path):
+                    try:
+                        os.remove(path)
+                    except OSError as exc:
+                        log.warning("cannot delete %s: %s", path, exc)
             return
         path = os.path.join(local_dir, dl.name)
         if os.path.isfile(path):
@@ -389,15 +667,21 @@ class QBittorrentAPI:
             dl = self.state.get(btih)
             if dl is None:
                 continue
-            try:
-                if pause:
-                    self.ec.pause(dl.ed2k)
-                else:
-                    self.ec.resume(dl.ed2k)
-            except ECError as exc:
-                log.warning("cannot %s %s: %s", "pause" if pause else "resume", dl.name, exc)
+            queue = self._queue() if dl.is_album else {}
+            for ed2k in self._ed2k_hashes(dl):
+                if dl.is_album and ed2k not in queue:
+                    continue
+                try:
+                    if pause:
+                        self.ec.pause(ed2k)
+                    else:
+                        self.ec.resume(ed2k)
+                except ECError as exc:
+                    log.warning("cannot %s %s: %s", "pause" if pause else "resume", dl.name, exc)
             dl.paused = pause
             self.state.update(dl)
+            if dl.is_album and not pause:
+                self._enqueue_tracks(dl)
         return Response.text("")
 
     def _route_torrents_setForceStart(self, params) -> Response:
@@ -459,9 +743,9 @@ class QBittorrentAPI:
         except ECError:
             return ""
 
-    def _set_amule_category(self, dl: Download, index: int) -> None:
+    def _set_amule_category(self, dl: Download, index: int, ed2k: str | None = None) -> None:
         try:
-            self.ec.set_category(dl.ed2k, index)
+            self.ec.set_category(ed2k or dl.ed2k, index)
             log.info("moved %s to aMule category #%d", dl.name, index)
         except ECError as exc:
             log.warning("cannot set aMule category of %s: %s", dl.name, exc)
@@ -479,8 +763,6 @@ class QBittorrentAPI:
     _route_torrents_rename = _noop
     _route_torrents_recheck = _noop
     _route_torrents_reannounce = _noop
-    _route_torrents_addTags = _noop
-    _route_torrents_removeTags = _noop
     _route_torrents_setAutoManagement = _noop
     _route_torrents_toggleSequentialDownload = _noop
     _route_torrents_toggleFirstLastPiecePrio = _noop
@@ -531,6 +813,9 @@ class QBittorrentAPI:
         now = int(time.time())
         items = []
         for dl in self.state.all():
+            if dl.is_album:
+                items.append(self._album_item(dl, queue, incoming, local_dir, now))
+                continue
             qf = queue.get(dl.ed2k)
             done = dl.size
             speed = 0
@@ -574,59 +859,162 @@ class QBittorrentAPI:
             else:
                 eta = ETA_INFINITE
             items.append(
-                {
-                    "hash": dl.hash,
-                    "name": dl.name,
-                    "size": dl.size,
-                    "total_size": dl.size,
-                    "progress": round(progress, 4),
-                    "dlspeed": speed,
-                    "upspeed": 0,
-                    "downloaded": done,
-                    "uploaded": 0,
-                    "amount_left": remaining,
-                    "completed": done,
-                    "eta": eta,
-                    "state": state,
-                    "category": dl.category,
-                    "tags": "",
-                    "save_path": incoming,
-                    "content_path": incoming + dl.name,
-                    "download_path": "",
-                    "added_on": dl.added_on,
-                    "completion_on": dl.completed_on or -1,
-                    "last_activity": now if speed else dl.completed_on or dl.added_on,
-                    "seen_complete": now if sources else 0,
-                    "num_seeds": sources_xfer,
-                    "num_complete": sources,
-                    "num_leechs": 0,
-                    "num_incomplete": 0,
-                    "ratio": 0.0,
-                    "ratio_limit": 0.0,
-                    "seeding_time": 0,
-                    "seeding_time_limit": -2,
-                    "inactive_seeding_time_limit": -2,
-                    "priority": 0,
-                    "seq_dl": False,
-                    "f_l_piece_prio": False,
-                    "auto_tmm": False,
-                    "super_seeding": False,
-                    "force_start": False,
-                    "tracker": "",
-                    "trackers_count": 0,
-                    "magnet_uri": f"magnet:?xt=urn:btih:{dl.hash}&dn={dl.name}&xl={dl.size}",
-                    "availability": 1.0 if sources else 0.0,
-                    "dl_limit": -1,
-                    "up_limit": -1,
-                    "max_ratio": -1,
-                    "max_seeding_time": -1,
-                    "max_inactive_seeding_time": -1,
-                    "time_active": max(now - dl.added_on, 0),
-                    "infohash_v1": dl.hash,
-                    "infohash_v2": "",
-                }
+                self._torrent(dl, done, speed, sources, sources_xfer, state, eta, incoming, now if speed else dl.completed_on or dl.added_on, now)
             )
         return items
+
+    def _torrent(self, dl, done, speed, sources, sources_xfer, state, eta, incoming, last_activity, now, size=None) -> dict:
+        size = dl.size if size is None else size  # an album's size is that of its wanted tracks
+        progress = (done / size) if size else 0.0
+        remaining = max(size - done, 0)
+        return {
+            "hash": dl.hash,
+            "name": dl.name,
+            "size": size,
+            "total_size": dl.size,
+            "progress": round(progress, 4),
+            "dlspeed": speed,
+            "upspeed": 0,
+            "downloaded": done,
+            "uploaded": 0,
+            "amount_left": remaining,
+            "completed": done,
+            "eta": eta,
+            "state": state,
+            "category": dl.category,
+            "tags": ", ".join(dl.tags),
+            "save_path": incoming,
+            "content_path": incoming + dl.name,
+            "download_path": "",
+            "added_on": dl.added_on,
+            "completion_on": dl.completed_on or -1,
+            "last_activity": last_activity,
+            "seen_complete": now if sources else 0,
+            "num_seeds": sources_xfer,
+            "num_complete": sources,
+            "num_leechs": 0,
+            "num_incomplete": 0,
+            "ratio": 0.0,
+            "ratio_limit": 0.0,
+            "seeding_time": 0,
+            "seeding_time_limit": -2,
+            "inactive_seeding_time_limit": -2,
+            "priority": 0,
+            "seq_dl": False,
+            "f_l_piece_prio": False,
+            "auto_tmm": False,
+            "super_seeding": False,
+            "force_start": False,
+            "tracker": "",
+            "trackers_count": 0,
+            "magnet_uri": f"magnet:?xt=urn:btih:{dl.hash}&dn={quote(dl.name, safe='')}&xl={dl.size}",
+            "availability": 1.0 if sources else 0.0,
+            "dl_limit": -1,
+            "up_limit": -1,
+            "max_ratio": -1,
+            "max_seeding_time": -1,
+            "max_inactive_seeding_time": -1,
+            "time_active": max(now - dl.added_on, 0),
+            "infohash_v1": dl.hash,
+            "infohash_v2": "",
+        }
+
+    # ------------------------------------------------------------------
+    # Virtual albums
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _ed2k_hashes(dl: Download) -> list[str]:
+        return [t["ed2k"] for t in dl.files] if dl.is_album else [dl.ed2k]
+
+    @staticmethod
+    def _track_done_bytes(track: dict, queue: dict[str, QueuedFile]) -> int:
+        if track["done"]:
+            return track["size"]
+        qf = queue.get(track["ed2k"])
+        return qf.done if qf is not None else 0
+
+    def _gather_track(self, track: dict, qf: QueuedFile | None, local_dir: str | None, folder: str) -> bool:
+        """True once the track sits finished in the album folder, putting it
+        there (hard link, else copy) as soon as aMule has completed it. The
+        original stays in aMule's incoming dir, shared."""
+        if not local_dir:
+            return qf is not None and qf.is_complete
+        target = os.path.join(local_dir, folder, track["name"])
+        if os.path.isfile(target) and os.path.getsize(target) == track["size"]:
+            return True
+        source = os.path.join(local_dir, track["name"])
+        if not os.path.isfile(source) or os.path.getsize(source) != track["size"]:
+            return False
+        if qf is not None and not qf.is_complete:
+            return False
+        try:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            try:
+                os.link(source, target)
+            except OSError:
+                shutil.copy2(source, target)
+        except OSError as exc:
+            log.warning("cannot gather %s into %s: %s", track["name"], folder, exc)
+            return False
+        log.info("track %s finished (%s)", track["name"], folder)
+        return True
+
+    def _album_item(self, dl: Download, queue: dict[str, QueuedFile], incoming: str, local_dir: str | None, now: int) -> dict:
+        wanted = [t for t in dl.files if t["wanted"]]
+        done = speed = xfer = 0
+        sources: int | None = None
+        listed = changed = error = False
+        missing = []
+        for track in wanted:
+            qf = queue.get(track["ed2k"])
+            listed = listed or qf is not None
+            if not track["done"] and self._gather_track(track, qf, local_dir, dl.name):
+                track["done"] = changed = True
+            if track["done"]:
+                done += track["size"]
+                continue
+            if qf is None:
+                missing.append(track)
+                sources = 0
+                continue
+            done += qf.done
+            speed += qf.speed
+            xfer += qf.sources_xfer
+            sources = qf.sources if sources is None else min(sources, qf.sources)
+            error = error or qf.status in (C.PS_ERROR, C.PS_INSUFFICIENT)
+        size = sum(t["size"] for t in wanted)
+        if wanted and all(t["done"] for t in wanted):
+            state = STATE_COMPLETED
+            if not dl.completed_on:
+                dl.completed_on = now
+                changed = True
+        elif dl.paused:
+            state = STATE_PAUSED_DL
+        elif error:
+            state = STATE_ERROR
+        elif not listed and now - dl.added_on < MISSING_GRACE:
+            state = STATE_METADATA
+        else:
+            if missing:
+                # aMule lost or never took these tracks (a restart, a full
+                # queue): hand them over again.
+                self._enqueue_tracks(dl)
+            state = STATE_DOWNLOADING if speed > 0 or xfer > 0 else STATE_STALLED
+        if changed:
+            self.state.update(dl)
+        if state == STATE_COMPLETED:
+            eta = 0
+        elif speed > 0:
+            eta = min(int(max(size - done, 0) / speed), ETA_INFINITE)
+        else:
+            eta = ETA_INFINITE
+        # ed2k waits for queue slots for hours: a track with sources counts
+        # as activity, or clients that drop torrents idle for an hour
+        # (Aurral) would give up on every album.
+        active = speed > 0 or bool(sources)
+        last_activity = now if active and state != STATE_COMPLETED else dl.completed_on or dl.added_on
+        return self._torrent(dl, done, speed, sources or 0, xfer, state, eta, incoming, last_activity, now, size=size)
 
     @staticmethod
     def _state_from_queue(qf: QueuedFile, dl: Download) -> str:
@@ -642,3 +1030,7 @@ class QBittorrentAPI:
         if qf.sources_xfer > 0 or qf.speed > 0:
             return STATE_DOWNLOADING
         return STATE_STALLED
+
+
+def _split_tags(raw: str) -> list[str]:
+    return [t.strip() for t in raw.split(",") if t.strip()]
