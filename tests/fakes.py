@@ -22,6 +22,10 @@ class FakeEC:
         self.progress_values = [100]
         self.incoming = "/data/incoming"
         self.fail_add = False
+        self.amule_categories: dict[int, str] = {}
+        self.created_categories: list[tuple[str, str]] = []
+        self.category_changes: list[tuple[str, int]] = []
+        self.fail_categories = False
 
     # connection -----------------------------------------------------
     def connect(self):
@@ -64,6 +68,24 @@ class FakeEC:
         ed2k = parts[4].upper()
         if ed2k not in self.queue:
             self.queue[ed2k] = make_queued(ed2k, unquote(parts[2]), int(parts[3]))
+            self.queue[ed2k].category = category
+
+    # categories -----------------------------------------------------
+    def categories(self):
+        if self.fail_categories:
+            raise ECError("boom")
+        return dict(self.amule_categories)
+
+    def create_category(self, title, path, comment="", color=0, prio=0):
+        self.created_categories.append((title, path))
+        self.amule_categories[len(self.amule_categories) + 1] = title
+
+    def set_category(self, file_hash, category):
+        self.category_changes.append((file_hash.upper(), category))
+        qf = self.queue.get(file_hash.upper())
+        if qf is None:
+            raise ECError("FileHash not found")
+        qf.category = category
 
     def download_queue(self):
         return list(self.queue.values())

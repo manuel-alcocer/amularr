@@ -207,3 +207,83 @@ def test_set_category_requires_existing(env):
 def test_unknown_endpoint_404(env):
     api, *_ = env
     assert call(api, "torrents/whatever").status == 404
+
+
+def test_add_creates_amule_category(env):
+    api, ec, *_ = env
+    magnet = magnet_link(make_result(ED2K, "x.mkv", 10))
+    call(api, "torrents/add", "POST", urls=magnet, category="tv-sonarr")
+    assert ec.created_categories == [("tv-sonarr", "/data/incoming")]
+    assert ec.amule_categories == {1: "tv-sonarr"}
+    assert ec.queue[ED2K].category == 1
+
+    # A second download in the same category reuses it.
+    other = "FEDCBA9876543210FEDCBA9876543210"
+    call(api, "torrents/add", "POST", urls=magnet_link(make_result(other, "y.mkv", 10)), category="tv-sonarr")
+    assert len(ec.created_categories) == 1
+    assert ec.queue[other].category == 1
+
+
+def test_add_reuses_existing_amule_category_case_insensitive(env):
+    api, ec, *_ = env
+    ec.amule_categories = {1: "Películas", 2: "Radarr"}
+    call(api, "torrents/add", "POST", urls=magnet_link(make_result(ED2K, "x.mkv", 10)), category="radarr")
+    assert ec.created_categories == []
+    assert ec.queue[ED2K].category == 2
+
+
+def test_add_without_category_leaves_amule_uncategorised(env):
+    api, ec, *_ = env
+    call(api, "torrents/add", "POST", urls=magnet_link(make_result(ED2K, "x.mkv", 10)))
+    assert ec.created_categories == []
+    assert ec.queue[ED2K].category == 0
+
+
+def test_amule_categories_can_be_disabled(env):
+    api, ec, state, cfg = env
+    cfg.amule_categories = False
+    call(api, "torrents/add", "POST", urls=magnet_link(make_result(ED2K, "x.mkv", 10)), category="radarr")
+    assert ec.created_categories == []
+    assert ec.queue[ED2K].category == 0
+    assert body(call(api, "torrents/info"))[0]["category"] == "radarr"
+
+
+def test_category_failure_does_not_block_download(env):
+    api, ec, *_ = env
+    ec.fail_categories = True
+    resp = call(api, "torrents/add", "POST", urls=magnet_link(make_result(ED2K, "x.mkv", 10)), category="radarr")
+    assert resp.body == b"Ok."
+    assert ec.queue[ED2K].category == 0
+    # The failure is remembered: polling does not hammer aMule.
+    ec.fail_categories = False
+    call(api, "torrents/info")
+    assert ec.created_categories == []
+
+
+def test_already_queued_file_is_moved_to_category(env):
+    api, ec, *_ = env
+    ec.queue[ED2K] = make_queued(ED2K, "x.mkv", 10)
+    ec.fail_add = True
+    call(api, "torrents/add", "POST", urls=magnet_link(make_result(ED2K, "x.mkv", 10)), category="radarr")
+    assert ec.queue[ED2K].category == 1
+
+
+def test_queued_downloads_without_amule_category_are_fixed(env):
+    api, ec, state, cfg = env
+    cfg.amule_categories = False
+    call(api, "torrents/add", "POST", urls=magnet_link(make_result(ED2K, "x.mkv", 10)), category="radarr")
+    assert ec.queue[ED2K].category == 0
+    cfg.amule_categories = True
+    call(api, "torrents/info")
+    assert ec.queue[ED2K].category == 1
+
+
+def test_create_and_set_category_reach_amule(env):
+    api, ec, *_ = env
+    call(api, "torrents/add", "POST", urls=magnet_link(make_result(ED2K, "x.mkv", 10)))
+    call(api, "torrents/createCategory", "POST", category="tv-sonarr")
+    assert ec.amule_categories == {1: "tv-sonarr"}
+    call(api, "torrents/setCategory", "POST", hashes=BTIH, category="tv-sonarr")
+    assert ec.queue[ED2K].category == 1
+    call(api, "torrents/setCategory", "POST", hashes=BTIH, category="")
+    assert ec.queue[ED2K].category == 0

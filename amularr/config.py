@@ -102,6 +102,9 @@ class Config:
     # Report finished downloads as pausedUP so the *arr apps remove them
     # after import; keep completed entries in aMule's list otherwise.
     clear_completed_in_amule: bool = True
+    # Mirror the *arr categories (tv-sonarr, radarr...) as aMule categories:
+    # created on demand and assigned to every download amularr adds.
+    amule_categories: bool = True
 
     log_level: str = "INFO"
 
@@ -150,6 +153,7 @@ class Config:
             local_incoming_dir=_env("AMULARR_LOCAL_INCOMING_DIR"),
             state_file=_env("AMULARR_STATE_FILE", "/data/amularr-state.json"),
             clear_completed_in_amule=_env_bool("AMULARR_CLEAR_COMPLETED", True),
+            amule_categories=_env_bool("AMULARR_AMULE_CATEGORIES", True),
             log_level=_env("AMULARR_LOG_LEVEL", "INFO").upper(),
         )
         if cfg.file_type.lower() in ("", "any", "none"):

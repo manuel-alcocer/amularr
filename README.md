@@ -71,6 +71,7 @@ Variables de entorno:
 | `AMULARR_VIDEO_EXTENSIONS` | mkv avi mp4 ... | Extensiones aceptadas en las categorías de series/películas |
 | `AMULARR_INCOMING_DIR` | la ruta de aMule | Directorio Incoming tal como lo ven Sonarr/Radarr (`content_path`) |
 | `AMULARR_LOCAL_INCOMING_DIR` | igual que el anterior | Directorio Incoming tal como lo ve amularr (comprobación de finalización, borrados) |
+| `AMULARR_AMULE_CATEGORIES` | `true` | Crear en aMule la categoría de Sonarr/Radarr (`tv-sonarr`, `radarr`...) y asignársela a cada descarga |
 | `AMULARR_STATE_FILE` | `/data/amularr-state.json` | Estado persistente |
 | `AMULARR_QBT_USERNAME` / `AMULARR_QBT_PASSWORD` | | Credenciales opcionales de la fachada qBittorrent |
 | `AMULARR_LOG_LEVEL` | `INFO` | Nivel de log |

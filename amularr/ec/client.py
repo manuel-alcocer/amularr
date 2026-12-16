@@ -378,6 +378,38 @@ class ECClient:
             return "", ""
         return dirs.get_str(C.TAG_DIRECTORIES_INCOMING), dirs.get_str(C.TAG_DIRECTORIES_TEMP)
 
+    def categories(self) -> dict[int, str]:
+        """Return the core's categories as {index: title}. Index 0 is the
+        built-in "all/uncategorised" entry and is not included."""
+        req = Packet.new(C.OP_GET_PREFERENCES, C.DETAIL_CMD).add(Tag.uint(C.TAG_SELECT_PREFS, C.PREFS_CATEGORIES))
+        reply = self.request(req)
+        cats = reply.find(C.TAG_PREFS_CATEGORIES)
+        if cats is None:  # the core omits the tag when only index 0 exists
+            return {}
+        result = {}
+        for tag in cats.find_all(C.TAG_CATEGORY):
+            index = tag.get_int()
+            if index:
+                result[index] = tag.get_str(C.TAG_CATEGORY_TITLE)
+        return result
+
+    def create_category(self, title: str, path: str, comment: str = "", color: int = 0, prio: int = 0) -> None:
+        """Create a category. The core answers OP_FAILED (raised as ECError)
+        when the path is unusable, but the category is created anyway with
+        the incoming directory as its path."""
+        tag = Tag.uint(C.TAG_CATEGORY, 0)
+        tag.add(Tag.string(C.TAG_CATEGORY_PATH, path))
+        tag.add(Tag.string(C.TAG_CATEGORY_COMMENT, comment))
+        tag.add(Tag.uint(C.TAG_CATEGORY_COLOR, color))
+        tag.add(Tag.uint(C.TAG_CATEGORY_PRIO, prio))
+        tag.add(Tag.string(C.TAG_CATEGORY_TITLE, title))
+        self.request(Packet(C.OP_CREATE_CATEGORY).add(tag))
+
+    def set_category(self, file_hash: str, category: int) -> None:
+        """Move a queued file to another category (0 = none)."""
+        tag = Tag.hash16(C.TAG_PARTFILE, file_hash).add(Tag.uint(C.TAG_PARTFILE_CAT, category))
+        self.request(Packet(C.OP_PARTFILE_SET_CAT).add(tag))
+
     def stats(self) -> dict[str, int]:
         reply = self.request(Packet.new(C.OP_STAT_REQ, C.DETAIL_CMD))
         return {

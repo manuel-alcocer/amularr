@@ -69,6 +69,7 @@ Environment variables:
 | `AMULARR_VIDEO_EXTENSIONS` | mkv avi mp4 ... | Extensions accepted for TV/movie categories |
 | `AMULARR_INCOMING_DIR` | aMule's own path | Incoming directory as Sonarr/Radarr see it (`content_path`) |
 | `AMULARR_LOCAL_INCOMING_DIR` | same as above | Incoming directory as amularr sees it (completion checks, deletes) |
+| `AMULARR_AMULE_CATEGORIES` | `true` | Create the Sonarr/Radarr category (`tv-sonarr`, `radarr`...) in aMule and assign it to every download |
 | `AMULARR_STATE_FILE` | `/data/amularr-state.json` | Persistent state |
 | `AMULARR_QBT_USERNAME` / `AMULARR_QBT_PASSWORD` | | Optional credentials for the qBittorrent facade |
 | `AMULARR_LOG_LEVEL` | `INFO` | Logging level |

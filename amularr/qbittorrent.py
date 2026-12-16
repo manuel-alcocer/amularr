@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import secrets
+import threading
 import time
 from dataclasses import dataclass
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -27,6 +28,9 @@ log = logging.getLogger(__name__)
 API_VERSION = "2.9.3"
 APP_VERSION = "v4.6.7"
 ETA_INFINITE = 8640000
+# Seconds to wait before trying again to create an aMule category that
+# could not be created or found.
+CATEGORY_RETRY_INTERVAL = 600
 
 STATE_DOWNLOADING = "downloading"
 STATE_STALLED = "stalledDL"
@@ -69,6 +73,8 @@ class QBittorrentAPI:
         self.search = search
         self.config = config
         self._sessions: set[str] = set()
+        self._category_lock = threading.Lock()
+        self._category_failures: dict[str, float] = {}
 
     # ------------------------------------------------------------------
     # Dispatch
@@ -246,6 +252,7 @@ class QBittorrentAPI:
         if not name:
             return Response.text("Category name is empty", 400)
         self.state.add_category(name, params.get("savePath", ""))
+        self._amule_category(name)
         return Response.text("")
 
     def _route_torrents_editCategory(self, params) -> Response:
@@ -261,11 +268,16 @@ class QBittorrentAPI:
         category = params.get("category", "")
         if category and category not in self.state.categories:
             return Response.text("Incorrect category name", 409)
+        index = self._amule_category(category)
+        queue = self._queue()
         for btih in self._hashes(params):
             dl = self.state.get(btih)
             if dl is not None:
                 dl.category = category
                 self.state.update(dl)
+                qf = queue.get(dl.ed2k)
+                if qf is not None and not qf.is_complete and qf.category != index:
+                    self._set_amule_category(dl, index)
         return Response.text("")
 
     def _route_torrents_add(self, params) -> Response:
@@ -298,12 +310,15 @@ class QBittorrentAPI:
             dl = Download(magnet.btih, ed2k, name, size, category)
         if category and category not in self.state.categories:
             self.state.add_category(category)
+        index = self._amule_category(category)
         try:
-            self.ec.add_link(dl.ed2k_link)
+            self.ec.add_link(dl.ed2k_link, index)
         except ECError as exc:
             if "already" not in str(exc).lower():
                 raise
             log.info("%s already in aMule queue", dl.name)
+            if index:
+                self._set_amule_category(dl, index)
         dl.paused = paused
         self.state.add(dl)
         if paused:
@@ -390,6 +405,67 @@ class QBittorrentAPI:
             return self._pause_resume(params, False)
         return Response.text("")
 
+    # ------------------------------------------------------------------
+    # aMule categories
+    # ------------------------------------------------------------------
+
+    def _amule_category(self, name: str) -> int:
+        """Index of the aMule category titled ``name``, creating it when it
+        does not exist. Returns 0 (no category) when categories are
+        disabled or aMule cannot provide one: a category problem must never
+        make a download fail."""
+        if not name or not self.config.amule_categories:
+            return 0
+        with self._category_lock:
+            failed_at = self._category_failures.get(name)
+            if failed_at is not None and time.time() - failed_at < CATEGORY_RETRY_INTERVAL:
+                return 0
+            try:
+                index = self._find_amule_category(name)
+                if index is None:
+                    try:
+                        self.ec.create_category(name, self._amule_incoming_dir(), comment="Created by amularr")
+                    except ECError as exc:
+                        # The core reports OP_FAILED when it dislikes the path
+                        # but still creates the category on its incoming dir.
+                        log.warning("aMule complained while creating category %r: %s", name, exc)
+                    index = self._find_amule_category(name)
+                    if index is None:
+                        raise ECError("category not found after creating it")
+                    log.info("created aMule category %r (#%d)", name, index)
+            except ECError as exc:
+                log.warning("cannot get aMule category %r: %s", name, exc)
+                self._category_failures[name] = time.time()
+                return 0
+            self._category_failures.pop(name, None)
+            return index
+
+    def _find_amule_category(self, name: str) -> int | None:
+        categories = self.ec.categories()
+        for index, title in categories.items():
+            if title == name:
+                return index
+        folded = name.casefold()
+        for index, title in categories.items():
+            if title.casefold() == folded:
+                return index
+        return None
+
+    def _amule_incoming_dir(self) -> str:
+        """Incoming directory as aMule sees it. New categories point here,
+        so finished files land where Sonarr/Radarr already look."""
+        try:
+            return self.ec.directories()[0]
+        except ECError:
+            return ""
+
+    def _set_amule_category(self, dl: Download, index: int) -> None:
+        try:
+            self.ec.set_category(dl.ed2k, index)
+            log.info("moved %s to aMule category #%d", dl.name, index)
+        except ECError as exc:
+            log.warning("cannot set aMule category of %s: %s", dl.name, exc)
+
     # Accepted but meaningless for ed2k.
     def _noop(self, params) -> Response:
         return Response.text("")
@@ -466,6 +542,12 @@ class QBittorrentAPI:
                 sources = qf.sources
                 sources_xfer = qf.sources_xfer
                 state = self._state_from_queue(qf, dl)
+                if dl.category and qf.category == 0 and not qf.is_complete:
+                    # Added before amularr managed aMule categories, or the
+                    # category could not be created back then.
+                    index = self._amule_category(dl.category)
+                    if index:
+                        self._set_amule_category(dl, index)
                 if qf.name and qf.name != dl.name:
                     dl.name = qf.name
                     self.state.update(dl)

@@ -56,7 +56,7 @@ their name.
 | Name | `aMule (amularr)` |
 | Host / Port | `amularr` / `8080` (no SSL, no URL base) |
 | Username / Password | only if `AMULARR_QBT_USERNAME` / `AMULARR_QBT_PASSWORD` are set |
-| Category | `tv-sonarr` / `radarr` (any name; amularr keeps categories in its state file) |
+| Category | `tv-sonarr` / `radarr` (any name; see *aMule categories*) |
 | Priority | lower than your real torrent client if you have one (see *Routing*) |
 | Remove Completed | on: Sonarr/Radarr delete the entry (and the file, if asked) after importing |
 
@@ -71,6 +71,21 @@ The client reports:
 `content_path` is `AMULARR_INCOMING_DIR/<file name>`; that directory must be
 reachable by Sonarr/Radarr at that same path (or through a remote path
 mapping for this client).
+
+### aMule categories
+
+The category Sonarr/Radarr send (`tv-sonarr`, `radarr`...) is also created
+in aMule the first time it is used, and every download is put in it, so aMule
+shows at a glance what belongs to series and what to movies. An existing
+category with that title (case ignored) is reused. New categories point at
+aMule's Incoming directory, so files end up where Sonarr/Radarr look for
+them; if you change a category's path in aMule, fix the paths yourself.
+
+Downloads already queued without a category are moved into theirs on the
+next Sonarr/Radarr poll. If aMule cannot create the category the download is
+still added, uncategorised, and amularr tries again after 10 minutes.
+`torrents/removeCategories` only removes amularr's category, never aMule's.
+Turn it off with `AMULARR_AMULE_CATEGORIES=false`.
 
 ## 3. Routing: keep amularr grabs away from a real qBittorrent
 
